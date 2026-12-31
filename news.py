@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -55,22 +56,41 @@ def extract(page, url, topic, day):
                     topic=topic, body=body)
 
 
-def collect(day):
-    archive = 'https://indianexpress.com/archive/'+day.replace('-', '/')+'/'
-    links = {t: [] for t in set(SECTIONS.values())}
-    for a in html(archive).select('a[href]'):
+def links_on_page(page, archive):
+    for a in page.select('a[href]'):
         url = urljoin(archive, a['href']).split('?')[0].split('#')[0]
         parsed = urlsplit(url)
         match = re.fullmatch(r'/article/([^/]+)/.+-\d+/?', parsed.path)
         if parsed.hostname != 'indianexpress.com' or parsed.scheme != 'https' or not match:
             continue
         topic = SECTIONS.get(match[1])
-        if topic and url not in links[topic] and 'live-updates' not in url:
-            links[topic].append(url)
-    articles = []
-    for topic in sorted(links):
-        count = 0
-        for url in links[topic][:14]:
+        if topic and 'live-updates' not in url:
+            yield topic, url
+
+
+def collect(day, checkpoint):
+    archive = 'https://indianexpress.com/archive/'+day.replace('-', '/')+'/'
+    articles = load(checkpoint) if checkpoint.exists() else []
+    counts = Counter(a['topic'] for a in articles)
+    topics = sorted(set(SECTIONS.values()))
+    seen = {a['url'].rstrip('/') for a in articles}
+    for number in range(1, 13):
+        if all(counts[t] >= 5 for t in topics):
+            break
+        index = archive if number == 1 else archive+f'page/{number}/'
+        try:
+            page = html(index)
+        except requests.RequestException as exc:
+            print(day, 'archive page', number, exc, flush=True)
+            if exc.response is not None and exc.response.status_code == 404:
+                break
+            if isinstance(exc, requests.ConnectionError) and not articles:
+                raise
+            continue
+        for topic, url in links_on_page(page, archive):
+            if counts[topic] >= 5 or url.rstrip('/') in seen:
+                continue
+            seen.add(url.rstrip('/'))
             time.sleep(0.6)
             try:
                 item = extract(html(url), url, topic, day)
@@ -78,10 +98,10 @@ def collect(day):
                 continue
             if item:
                 articles.append(item)
-                count += 1
-            if count == 7:
-                break
-        print(day, topic, count, 'articles', flush=True)
+                counts[topic] += 1
+                save(checkpoint, articles)
+        print(day, 'archive page', number, {t: counts[t] for t in topics}, flush=True)
+        time.sleep(0.6)
     return articles
 
 
@@ -144,10 +164,12 @@ def prepare(day, root):
     folder = Path(root)/day
     path = folder/'articles.json'
     if not path.exists():
-        articles = collect(day)
-        if len(articles) < 12:
-            raise RuntimeError(f'{day}: insufficient news. Supply {path} per README.')
-        save(path, articles)
+        partial = folder/'articles.partial.json'
+        articles = collect(day, partial)
+        counts = Counter(a['topic'] for a in articles)
+        if len(articles) < 12 or any(counts[t] < 2 for t in SECTIONS.values()):
+            raise RuntimeError(f'{day}: insufficient news {dict(counts)}. Retry to resume from {partial}.')
+        partial.replace(path)
     articles = load(path)
     if any(a['published_date'] != day or not a['body'] for a in articles):
         raise ValueError('Invalid article date or empty body')
