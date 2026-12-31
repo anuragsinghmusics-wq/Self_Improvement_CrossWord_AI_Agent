@@ -1,5 +1,7 @@
 import copy
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from datetime import date
 from unittest.mock import patch
 
@@ -9,11 +11,38 @@ from experiment import evaluate, play, probability, update
 from fixtures import synthetic
 from grid import layouts
 from main import split
-from news import extract, validate
+from news import collect, extract, validate, save
 from player import read, choose
 
 
 class EngineTest(unittest.TestCase):
+    def test_sparse_archive_resumes_and_paginates(self):
+        day = '2026-12-25'
+        root = 'https://indianexpress.com/'
+        archive = root+'archive/2026/12/25/'
+        def links(section, n):
+            return ''.join(f'<a href="/article/{section}/story-{i}/">x</a>' for i in range(n))
+        def fetch(url):
+            if url == archive:
+                markup = links('india', 4)+links('sports', 3)
+            elif url == archive+'page/2/':
+                markup = links('india', 5)+links('sports', 5)+links('entertainment', 3)
+            elif url == archive+'page/3/':
+                markup = links('entertainment', 5)
+            else:
+                self.assertIn('/article/', url)
+                markup = ('<meta property="article:published_time" content="2026-12-25T12:00:00+05:30">'
+                          '<h1>Test</h1><div class="story_details"><p>'+'news '*130+'</p></div>')
+            return BeautifulSoup(markup, 'html.parser')
+        with TemporaryDirectory() as tmp, patch('news.time.sleep'), patch('news.html', side_effect=fetch) as get:
+            path = Path(tmp)/'partial.json'
+            first = root+'article/india/story-0/'
+            save(path, [extract(fetch(first), first, 'current_affairs', day)])
+            articles = collect(day, path)
+            self.assertEqual(len({a['url'] for a in articles}), 15)
+            self.assertEqual(get.call_count, 17)
+            self.assertEqual(sum(a['topic']=='entertainment' for a in articles), 5)
+
     @classmethod
     def setUpClass(cls):
         cls.day = '2025-01-01'
